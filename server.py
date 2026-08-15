@@ -17,6 +17,7 @@ from typing import Optional
 import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field
+from rightmove import get_property, search
 
 mcp = FastMCP("uk_property_mcp")
 
@@ -170,21 +171,51 @@ def _scrape_market(postcode: str, radius: float, max_price: int) -> dict:
 async def uk_market_search(
     postcode: str = Field(..., description="UK postcode, e.g. DE6 1DQ"),
     radius: float = Field(1.0, description="Search radius in miles"),
-    max_price: int = Field(300000, description="Maximum price"),
+    min_price: Optional[int] = Field(None, description="Minimum price"),
+    max_price: Optional[int] = Field(300000, description="Maximum price"),
+    min_bedrooms: Optional[int] = Field(None, description="Minimum bedrooms"),
+    max_bedrooms: Optional[int] = Field(None, description="Maximum bedrooms"),
+    property_types: list[str] = Field(default_factory=list, description="detached, semi-detached, terraced, flat, bungalow, park-home"),
+    exclude_bungalows: bool = Field(False, description="Exclude all bungalow subtypes"),
+    added_to_site: str = Field("anytime", description="Rightmove maxDaysSinceAdded value: anytime, 1, 3, 7 or 14"),
+    keywords: str = Field("", description="Free-text Rightmove keywords"),
+    must_have: list[str] = Field(default_factory=list, description="Rightmove mustHave values, e.g. garden, parking"),
+    dont_show: list[str] = Field(default_factory=list, description="Rightmove dontShow values, e.g. retirement, sharedOwnership"),
+    active_only: bool = Field(False, description="Strictly return normalized AVAILABLE listings only"),
+    page: int = Field(1, ge=1, description="1-based response page"),
+    page_size: int = Field(50, ge=1, le=200, description="Listings per response page"),
+    max_results: int = Field(1000, ge=1, le=1000, description="Maximum listings fetched from Rightmove"),
 ) -> str:
     """Search Rightmove for active and STC listings near a postcode.
 
     Returns total counts, STC rate, median days on market, and full listing data.
     """
     try:
-        data = _scrape_market(postcode, radius, max_price)
+        data = search(postcode, radius=radius, min_price=min_price, max_price=max_price,
+                      min_bedrooms=min_bedrooms, max_bedrooms=max_bedrooms,
+                      property_types=property_types, exclude_bungalows=exclude_bungalows,
+                      added_to_site=added_to_site, keywords=keywords, must_have=must_have,
+                      dont_show=dont_show, active_only=active_only, max_results=max_results)
     except Exception as e:
         return json.dumps({"error": str(e)})
-    # Strip full listing array for concise output, keep summary
-    summary = {k: v for k, v in data.items() if k != "listings"}
-    summary["listing_count"] = len(data["listings"])
-    summary["sample_listings"] = data["listings"][:10]
-    return json.dumps(summary, indent=2, default=str)
+    start = (page - 1) * page_size
+    output = {k: v for k, v in data.items() if k != "listings"}
+    output.update({"page": page, "page_size": page_size,
+                   "total_pages": max(1, (len(data["listings"]) + page_size - 1) // page_size),
+                   "has_more": start + page_size < len(data["listings"]),
+                   "listings": data["listings"][start:start + page_size]})
+    return json.dumps(output, indent=2, default=str)
+
+
+@mcp.tool(name="get_rightmove_property", annotations={"readOnlyHint": True, "openWorldHint": True})
+async def get_rightmove_property(
+    property_id_or_url: str = Field(..., description="Rightmove property ID or property URL"),
+) -> str:
+    """Fetch a listing page and return description, features, media, location, agent, tenure and available metadata."""
+    try:
+        return json.dumps(get_property(property_id_or_url), indent=2, ensure_ascii=False, default=str)
+    except Exception as e:
+        return json.dumps({"error": str(e)})
 
 
 @mcp.tool(

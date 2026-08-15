@@ -18,7 +18,7 @@ import sqlite3
 from datetime import date, timedelta
 from pathlib import Path
 
-from server import _scrape_market
+from rightmove import ListingStatus, search
 
 DB_DEFAULT = Path(__file__).parent / "data" / "tracker.db"
 
@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS observations (
     property_id   INTEGER NOT NULL,
     price         INTEGER,
     is_stc        INTEGER,
+    status        TEXT NOT NULL DEFAULT 'UNKNOWN',
     dom           INTEGER,
     address       TEXT,
     type          TEXT,
@@ -41,6 +42,9 @@ def get_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.execute(SCHEMA)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(observations)")}
+    if "status" not in columns:
+        conn.execute("ALTER TABLE observations ADD COLUMN status TEXT NOT NULL DEFAULT 'UNKNOWN'")
     return conn
 
 
@@ -48,22 +52,24 @@ def take_snapshot(postcode: str, radius: float = 1.0, max_price: int = 500000,
                   db_path: Path = DB_DEFAULT) -> dict:
     """Capture today's listing states into the DB. Returns summary."""
     today = date.today().isoformat()
-    data = _scrape_market(postcode, radius, max_price)
+    data = search(postcode, radius=radius, max_price=max_price)
     conn = get_db(db_path)
     rows = [
-        (today, l["id"], l["price"], int(l["is_stc"]), l["dom"],
-         l["address"], l["type"], l["bedrooms"])
+        (today, l["id"], l["price"], int(l["status"] != ListingStatus.AVAILABLE.value),
+         l["status"], l["dom"], l["address"], l["type"], l["bedrooms"])
         for l in data["listings"]
     ]
     conn.executemany(
-        "INSERT OR REPLACE INTO observations VALUES (?,?,?,?,?,?,?,?)", rows
+        """INSERT OR REPLACE INTO observations
+           (snapshot_date, property_id, price, is_stc, status, dom, address, type, bedrooms)
+           VALUES (?,?,?,?,?,?,?,?,?)""", rows
     )
     conn.commit()
     return {
         "snapshot_date": today,
         "listings_saved": len(rows),
         "active": data["active_count"],
-        "stc": data["stc_count"],
+        "non_active": data["non_active_count"],
     }
 
 
@@ -84,36 +90,38 @@ def compute_transitions(db_path: Path = DB_DEFAULT, days: int = 30) -> dict:
 
     for prev_d, curr_d in zip(dates, dates[1:]):
         prev = {r[0]: r for r in conn.execute(
-            "SELECT property_id, price, is_stc, dom, address FROM observations WHERE snapshot_date = ?",
+            "SELECT property_id, price, status, dom, address FROM observations WHERE snapshot_date = ?",
             (prev_d,))}
         curr = {r[0]: r for r in conn.execute(
-            "SELECT property_id, price, is_stc, dom, address FROM observations WHERE snapshot_date = ?",
+            "SELECT property_id, price, status, dom, address FROM observations WHERE snapshot_date = ?",
             (curr_d,))}
 
-        for pid, (_, price, stc, dom, addr) in curr.items():
+        for pid, (_, price, status, dom, addr) in curr.items():
             if pid not in prev:
                 result["new_listings"].append(
                     {"date": curr_d, "address": addr, "price": price})
                 continue
-            _, p_price, p_stc, _, _ = prev[pid]
-            if not p_stc and stc:
+            _, p_price, p_status, _, _ = prev[pid]
+            if p_status == "AVAILABLE" and status in {"SOLD_STC", "UNDER_OFFER", "SALE_AGREED", "RESERVED"}:
                 result["went_stc"].append(
-                    {"date": curr_d, "address": addr, "price": price, "dom": dom})
-            elif p_stc and not stc:
+                    {"date": curr_d, "property_id": pid, "address": addr, "price": price, "dom": dom,
+                     "from_status": p_status, "to_status": status})
+            elif p_status in {"SOLD_STC", "UNDER_OFFER", "SALE_AGREED", "RESERVED"} and status == "AVAILABLE":
                 result["fell_through"].append(
-                    {"date": curr_d, "address": addr, "price": price})
+                    {"date": curr_d, "property_id": pid, "address": addr, "price": price,
+                     "from_status": p_status, "to_status": status})
             if p_price and price and p_price != price:
                 result["price_changes"].append(
-                    {"date": curr_d, "address": addr,
+                    {"date": curr_d, "property_id": pid, "address": addr,
                      "from": p_price, "to": price,
                      "pct": round((price - p_price) * 100 / p_price, 1)})
 
-        for pid, (_, price, stc, _, addr) in prev.items():
+        for pid, (_, price, status, _, addr) in prev.items():
             if pid not in curr:
                 result["removed"].append(
-                    {"date": curr_d, "address": addr, "price": price,
-                     "status": "likely completed (was STC)" if stc
-                               else "likely withdrawn (was active)"})
+                    {"date": curr_d, "property_id": pid, "address": addr, "price": price,
+                     "previous_status": status, "status": "REMOVED",
+                     "interpretation": "likely completed" if status != "AVAILABLE" else "likely withdrawn"})
 
     doms = sorted(t["dom"] for t in result["went_stc"])
     if doms:
@@ -127,7 +135,7 @@ def compute_transitions(db_path: Path = DB_DEFAULT, days: int = 30) -> dict:
 def cmd_snapshot(args: argparse.Namespace) -> None:
     s = take_snapshot(args.postcode, args.radius, args.max_price, Path(args.db))
     print(f"{s['snapshot_date']}: {s['listings_saved']} listings saved "
-          f"(active {s['active']}, stc {s['stc']})")
+          f"(active {s['active']}, non-active {s['non_active']})")
 
 
 def cmd_report(args: argparse.Namespace) -> None:
